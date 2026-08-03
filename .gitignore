@@ -1,0 +1,13 @@
+# Virtual environment
+.venv/
+
+# Converted translation models (regenerate with setup_translator.py)
+models/
+
+# Python
+__pycache__/
+*.pyc
+
+# OS
+Thumbs.db
+desktop.ini

@@ -1,0 +1,12 @@
+# Runtime dependencies (Python 3.12 — see README for why not 3.14)
+customtkinter
+faster-whisper
+pyaudio
+numpy
+sentencepiece
+# CUDA runtime libs (no wheels for macOS; CPU int8 is used there instead)
+nvidia-cublas-cu12; sys_platform != "darwin"
+nvidia-cudnn-cu12; sys_platform != "darwin"
+
+# Needed only once, by setup_translator.py (model conversion):
+#   pip install torch transformers

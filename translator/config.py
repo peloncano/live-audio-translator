@@ -21,10 +21,20 @@ import types
 
 # --------------------------- Models / inference ----------------------------
 MODEL_NAME        = "large-v3-turbo"  # Whisper model (stage 1: transcription)
-# DEVICE / COMPUTE_TYPE are resolved per-machine by resolve_backend() below
-# (engine.py calls it after apply_platform_shims()). CUDA GPU → fp16 (never
-# bf16 — the primary machine's RTX 2080 Ti is Turing); no CUDA (macOS,
-# non-NVIDIA) → CPU int8. Override with TRANSLATOR_DEVICE=cpu|cuda.
+MLX_WHISPER_REPO  = "mlx-community/whisper-large-v3-turbo"  # same model, Metal weights
+
+# Resolved per-machine by resolve_backend() below (engine.py calls it after
+# apply_platform_shims()) — the goal is the best available inference path on
+# whatever hardware the app is installed on:
+#   NVIDIA GPU        → WHISPER_BACKEND "ct2", DEVICE cuda/float16 (never bf16
+#                       — the primary machine's RTX 2080 Ti is Turing)
+#   Apple Silicon     → WHISPER_BACKEND "mlx" (Metal GPU); CT2 stages on cpu/int8
+#   everything else   → WHISPER_BACKEND "ct2", DEVICE cpu/int8
+# DEVICE/COMPUTE_TYPE always describe the CTranslate2 stages (Opus-MT, and
+# Whisper too when the backend is "ct2").
+# Overrides: TRANSLATOR_DEVICE=cpu|cuda, TRANSLATOR_WHISPER_BACKEND=ct2|mlx.
+WHISPER_BACKEND   = None              # "ct2" (faster-whisper) or "mlx" (Metal)
+BACKEND_DESC      = None              # short human-readable summary for the UI
 DEVICE            = None
 COMPUTE_TYPE      = None
 SAMPLE_RATE       = 16000             # Whisper's native sample rate
@@ -36,7 +46,8 @@ SILENCE_PEAK      = 0.010             # below this peak a buffer counts as silen
 # Audio is buffered while someone speaks and cut when they pause, so Whisper
 # and Opus-MT almost always receive complete sentences. Latency is now
 # "pause + inference" (~1 s after the speaker stops) instead of a fixed timer.
-PAUSE_SECONDS         = 0.6   # silence gap that ends an utterance
+PAUSE_SECONDS         = 0.9   # silence gap that ends an utterance (0.9: preachers
+                              # pause mid-sentence; 0.6 cut clauses in half — D14)
 MAX_UTTERANCE_SECONDS = 10    # soft cap — reached only during unbroken speech
 CAP_SPLIT_WINDOW      = 2.0   # at the cap, cut at the quietest moment within
                               # this trailing window; the audio after the cut
@@ -44,12 +55,43 @@ CAP_SPLIT_WINDOW      = 2.0   # at the cap, cut at the quietest moment within
 PRE_ROLL_SECONDS      = 0.3   # audio kept before speech onset (word attacks)
 MIN_VOICED_SECONDS    = 0.3   # discard blips with less voiced audio than this
 
+# ---- Transcription context & translation buffering (accuracy — D14) ------
+# Whisper decodes each utterance with an initial_prompt built from a rolling
+# tail of the transcript plus an optional per-language domain seed, so chunk
+# N+1 knows what chunk N said (fixes homophone drift: cuervos→cuerpos,
+# siegan→ciegan, aves→artes). Seeds are tuned for the primary use case
+# (church services); edit or empty them for other domains.
+DOMAIN_PROMPTS = {
+    "es": "Predicación cristiana evangélica; citas bíblicas Reina-Valera.",
+}
+CONTEXT_WORDS     = 40   # transcript words carried into the next prompt
+# Translation is held back until whole sentences are available (Opus-MT
+# mistranslates fragments); an unfinished remainder is flushed anyway once
+# it grows past this, and on Stop.
+MAX_PENDING_CHARS = 300
+
 # ------------------------------- Web server --------------------------------
 WEB_PORT = 8765                       # phones open http://<this-pc-ip>:8765
 
+# ------------------------- Reliability (D16) --------------------------------
+DOWNLOAD_STALL_SECONDS = 90   # model download with no bytes for this long → error
+WATCHDOG_SECONDS       = 180  # mic active but no worker output for this long → warn
+
 # -------------------------------- Paths ------------------------------------
 PROJECT_ROOT   = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-TRANSLATOR_DIR = os.path.join(PROJECT_ROOT, "models", "opus-mt-es-en-ct2")
+DB_PATH        = os.path.join(PROJECT_ROOT, "data", "translator.db")
+
+# ------------------- Stage 2: translation model (D15) ----------------------
+# Converted CTranslate2 model dirs (created by setup_translator.py).
+# "auto" picks the best installed model for this machine — see mt.resolve_model();
+# override with TRANSLATOR_MT=opus-mt|nllb-600m|madlad-3b.
+TRANSLATOR_MODEL = "auto"
+MT_MODEL_DIRS = {
+    "opus-mt":   os.path.join(PROJECT_ROOT, "models", "opus-mt-es-en-ct2"),
+    "nllb-600m": os.path.join(PROJECT_ROOT, "models", "nllb-200-600m-ct2"),
+    "madlad-3b": os.path.join(PROJECT_ROOT, "models", "madlad400-3b-ct2"),
+}
+TRANSLATOR_DIR = MT_MODEL_DIRS["opus-mt"]  # legacy name, kept for docs/tools
 
 # ------------------------------ Languages ----------------------------------
 # Fixing the input language skips Whisper's per-chunk detection — faster and
@@ -70,10 +112,9 @@ LANGUAGES = {
 }
 LANG_CODE_TO_NAME = {v: k for k, v in LANGUAGES.items() if v}
 
-# Languages stage 2 can translate to English (code -> converted model dir).
-# To add a language: convert its Opus-MT model (see setup_translator.py) and
-# add an entry here.
-TRANSLATABLE = {"es": TRANSLATOR_DIR}
+# Which languages stage 2 can translate depends on the selected model:
+# Opus-MT is es-only; NLLB/MADLAD cover every language above. Ask
+# mt.available_sources() — there is no static TRANSLATABLE list anymore (D15).
 
 
 _shims_applied = False
@@ -125,23 +166,43 @@ def apply_platform_shims():
 
 
 def resolve_backend():
-    """Pick (DEVICE, COMPUTE_TYPE) for this machine. Idempotent.
+    """Pick the best inference path for this machine. Idempotent.
 
     Must run AFTER apply_platform_shims(): the CUDA libraries have to be on
     the loader path before ctranslate2 probes for devices. TRANSLATOR_DEVICE
-    forces the choice ("cpu", or "cuda" to fail loudly if CUDA is broken).
+    forces the CT2 device ("cpu", or "cuda" to fail loudly if CUDA is
+    broken); TRANSLATOR_WHISPER_BACKEND=ct2 forces faster-whisper on an
+    Apple-Silicon Mac (for comparing the two).
     """
-    global DEVICE, COMPUTE_TYPE
-    if DEVICE is not None:
-        return DEVICE, COMPUTE_TYPE
+    global WHISPER_BACKEND, BACKEND_DESC, DEVICE, COMPUTE_TYPE
+    if WHISPER_BACKEND is not None:
+        return
 
     import ctranslate2  # deferred: only safe to import once shims are applied
 
-    forced = os.environ.get("TRANSLATOR_DEVICE", "").strip().lower()
-    use_cuda = (forced == "cuda" or
-                (not forced and ctranslate2.get_cuda_device_count() > 0))
+    forced_dev = os.environ.get("TRANSLATOR_DEVICE", "").strip().lower()
+    forced_whisper = os.environ.get("TRANSLATOR_WHISPER_BACKEND", "").strip().lower()
+    use_cuda = (forced_dev == "cuda" or
+                (not forced_dev and ctranslate2.get_cuda_device_count() > 0))
+
     if use_cuda:
+        # CTranslate2's CUDA path is the best option for both stages.
+        WHISPER_BACKEND = "ct2"
         DEVICE, COMPUTE_TYPE = "cuda", "float16"  # fp16 tensor cores; never bf16
+        BACKEND_DESC = "CUDA float16"
+        return
+
+    DEVICE, COMPUTE_TYPE = "cpu", "int8"  # CT2 stages (Opus-MT at minimum)
+
+    import importlib.util
+    import platform
+    apple_gpu = (sys.platform == "darwin" and platform.machine() == "arm64"
+                 and importlib.util.find_spec("mlx_whisper") is not None)
+    if apple_gpu and forced_whisper != "ct2":
+        # CTranslate2 has no Metal backend; MLX runs Whisper on the GPU.
+        # Opus-MT stays on CT2/CPU — it's tiny (~50-150 ms even on CPU).
+        WHISPER_BACKEND = "mlx"
+        BACKEND_DESC = "Metal GPU (MLX)"
     else:
-        DEVICE, COMPUTE_TYPE = "cpu", "int8"      # quantized CPU path
-    return DEVICE, COMPUTE_TYPE
+        WHISPER_BACKEND = "ct2"
+        BACKEND_DESC = "CPU int8"

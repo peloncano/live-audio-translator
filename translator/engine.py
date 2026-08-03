@@ -1,33 +1,41 @@
 """The two-stage pipeline and its worker thread.
 
-Stage 1: Whisper large-v3-turbo TRANSCRIBES the spoken language.
+Stage 1: Whisper large-v3-turbo TRANSCRIBES the spoken language, through the
+         per-platform backend adapter in backends.py (CUDA fp16, Apple Metal,
+         or CPU int8 — whichever is best on this machine).
          (turbo was distilled without the translate task, so translation is
           done separately rather than asking Whisper for it.)
 Stage 2: Opus-MT es->en (CTranslate2) translates the transcript.
-
-Both stages run on the backend picked by config.resolve_backend():
-CUDA fp16 where an NVIDIA GPU exists, otherwise CPU int8.
 """
 
 from . import config
 
-config.apply_platform_shims()  # MUST precede the faster_whisper import
+config.apply_platform_shims()  # MUST precede any faster_whisper import
 config.resolve_backend()       # MUST follow the shims (CUDA probing)
 
-import os
 import platform
 import queue
 import subprocess
 import threading
+import time
 
 import numpy as np
-import ctranslate2
-import sentencepiece as spm
-from faster_whisper import WhisperModel
+
+from . import backends, mt, textflow
 
 
 def device_name():
     """Best-effort human-readable device name (proof of where inference runs)."""
+    if config.WHISPER_BACKEND == "mlx":
+        try:
+            out = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"],
+                                 capture_output=True, text=True, timeout=5)
+            chip = out.stdout.strip()
+            if chip:
+                return f"{chip} GPU (Metal)"
+        except Exception:
+            pass
+        return "Apple GPU (Metal)"
     if config.DEVICE != "cuda":
         return f"CPU ({platform.machine()})"
     try:
@@ -49,70 +57,54 @@ class TranslationEngine:
 
     def __init__(self):
         self.whisper = None
-        self.translator = None
-        self.sp_source = None
-        self.sp_target = None
+        self.mt = None
 
     @property
     def loaded(self):
         return self.whisper is not None
 
     def load(self, on_status=lambda msg: None):
-        """Load both models onto the GPU. Safe to call again (no-op)."""
+        """Load both models. Safe to call again (no-op)."""
         if self.whisper is None:
-            on_status(f"Loading Whisper {config.MODEL_NAME} on GPU…")
-            self.whisper = WhisperModel(
-                config.MODEL_NAME, device=config.DEVICE,
-                compute_type=config.COMPUTE_TYPE)
+            whisper = backends.create_whisper()
+            whisper.load(on_status)
+            self.whisper = whisper  # assign only after a successful load
 
-        if self.translator is None and os.path.isdir(config.TRANSLATOR_DIR):
-            on_status("Loading Opus-MT es→en translator on GPU…")
-            self.translator = ctranslate2.Translator(
-                config.TRANSLATOR_DIR, device=config.DEVICE,
-                compute_type=config.COMPUTE_TYPE)
-            self.sp_source = spm.SentencePieceProcessor(
-                os.path.join(config.TRANSLATOR_DIR, "source.spm"))
-            self.sp_target = spm.SentencePieceProcessor(
-                os.path.join(config.TRANSLATOR_DIR, "target.spm"))
+        if self.mt is None:
+            translator = mt.create_translator()
+            if translator is not None:
+                translator.load(on_status)
+                self.mt = translator
 
-    def translate_text(self, text):
-        """Source-language text -> English text, on the GPU (~50-150 ms)."""
-        tokens = self.sp_source.encode(text, out_type=str) + ["</s>"]
-        results = self.translator.translate_batch([tokens], beam_size=2)
-        pieces = [p for p in results[0].hypotheses[0] if p != "</s>"]
-        return self.sp_target.decode(pieces)
+    def reset(self):
+        """Drop both models so the next load() starts fresh (worker retry
+        after a fatal inference error — D16)."""
+        self.whisper = None
+        self.mt = None
 
-    def process_chunk(self, audio_f32, language):
-        """One audio chunk -> (transcript, translation-or-None, lang) or None.
+    def can_translate(self, lang):
+        return self.mt is not None and lang in self.mt.sources
 
-        language: fixed ISO code, or None for auto-detect.
+    def translate_text(self, text, src_lang):
+        """Source-language text -> English text (~50-300 ms warm)."""
+        return self.mt.translate(text, src_lang)
+
+    def transcribe_chunk(self, audio_f32, language, prompt=None):
+        """One audio chunk -> (transcript, lang) or None.
+
+        language: fixed ISO code, or None for auto-detect. prompt: Whisper
+        initial_prompt (rolling context — built by the worker, D14).
+        Translation is orchestrated by InferenceWorker, which buffers
+        transcripts until whole sentences are available.
         """
         # Fast path: skip chunks with no audible signal at all
         if float(np.abs(audio_f32).max()) < config.SILENCE_PEAK:
             return None
 
-        segments, info = self.whisper.transcribe(
-            audio_f32,
-            task="transcribe",
-            language=language,     # None = auto-detect
-            beam_size=1,
-            # The recorder already segments by voice activity, so Whisper's
-            # internal VAD is redundant here — and it tended to clip quiet
-            # first/last words off an utterance (breathy sentence endings).
-            vad_filter=False,
-        )
-        text = " ".join(s.text.strip() for s in segments).strip()
+        text, detected = self.whisper.transcribe(audio_f32, language, prompt)
         if not text:
             return None
-
-        lang = language or info.language
-        translation = None
-        if lang == "en":
-            translation = text  # already English: mirror the transcript
-        elif lang in config.TRANSLATABLE and self.translator is not None:
-            translation = self.translate_text(text)
-
-        return text, translation, lang
+        return text, (language or detected)
 
 
 class InferenceWorker(threading.Thread):
@@ -135,32 +127,89 @@ class InferenceWorker(threading.Thread):
         self.on_fatal = on_fatal       # callback(Exception) — worker is dead
 
     def run(self):
-        try:
-            self.engine.load(self.on_status)
-            if self.engine.translator is None:
-                self.on_status("Translator model missing — run setup_translator.py. "
-                               "Transcript-only mode.")
-            ready = (f"Device: {device_name()}  |  Whisper {config.MODEL_NAME} + Opus-MT "
-                     f"on {config.DEVICE} ({config.COMPUTE_TYPE})  —  listening…")
-            self.on_status(ready)
+        # One automatic recovery attempt after a fatal engine error (D16):
+        # reload the models and keep going; a second failure surfaces.
+        for attempt in (1, 2):
+            try:
+                self._session()
+                return
+            except Exception as e:  # CUDA/cuDNN failure, OOM, model load error...
+                if attempt == 1 and not self.stop_event.is_set():
+                    self.on_status(f"Engine error: {e} — reloading models and "
+                                   "retrying…")
+                    try:
+                        self.engine.reset()
+                    except Exception:
+                        pass
+                    time.sleep(2)
+                else:
+                    self.on_fatal(e)
+                    return
 
-            while not self.stop_event.is_set():
-                try:
-                    raw = self.audio_queue.get(timeout=0.25)
-                except queue.Empty:
-                    continue
+    def _session(self):
+        self.engine.load(self.on_status)
+        if self.engine.mt is None:
+            self.on_status("Translator model missing — run setup_translator.py. "
+                           "Transcript-only mode.")
+        mt_name = self.engine.mt.name if self.engine.mt else "no translator"
+        ready = (f"Device: {device_name()}  |  Whisper {config.MODEL_NAME} "
+                 f"({config.BACKEND_DESC}) + {mt_name} ({config.DEVICE} "
+                 f"{config.COMPUTE_TYPE})  —  listening…")
+        self.on_status(ready)
 
-                # Int16 bytes -> normalized float32 in [-1.0, 1.0]
-                audio = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
-                result = self.engine.process_chunk(audio, self.language)
-                if result is None:
-                    continue
+        # Rolling transcript tail fed back to Whisper as initial_prompt,
+        # and transcript held back from translation until sentences
+        # complete (both D14 — accuracy on continuous speech).
+        context = ""
+        pending = ""
+        pending_lang = None
 
-                text, translation, lang = result
-                if self.language is None and lang:
-                    name = config.LANG_CODE_TO_NAME.get(lang, lang)
-                    self.on_status(f"{ready.split('—')[0]}—  detected: {name}")
-                self.on_result(text, translation, lang)
+        def take_translatable(force=False):
+            """Complete sentences from the pending buffer (or all of it
+            when forced / oversized), removing what's taken."""
+            nonlocal pending
+            complete, rest = textflow.split_sentences(pending)
+            if not complete and (force or len(pending) > config.MAX_PENDING_CHARS):
+                complete, rest = pending.strip(), ""
+            if complete:
+                pending = rest
+            return complete
 
-        except Exception as e:  # CUDA/cuDNN failure, OOM, model load error...
-            self.on_fatal(e)
+        while not self.stop_event.is_set():
+            try:
+                raw = self.audio_queue.get(timeout=0.25)
+            except queue.Empty:
+                continue
+
+            # Int16 bytes -> normalized float32 in [-1.0, 1.0]
+            audio = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+            seed = config.DOMAIN_PROMPTS.get(self.language, "")
+            result = self.engine.transcribe_chunk(
+                audio, self.language, f"{seed} {context}".strip() or None)
+            if result is None:
+                continue
+
+            text, lang = result
+            context = " ".join((context + " " + text)
+                               .split()[-config.CONTEXT_WORDS:])
+            if self.language is None and lang:
+                name = config.LANG_CODE_TO_NAME.get(lang, lang)
+                self.on_status(f"{ready.split('—')[0]}—  detected: {name}")
+
+            translation = None
+            if lang == "en":
+                translation = text  # already English: mirror the transcript
+            elif self.engine.can_translate(lang):
+                pending += (" " if pending else "") + text
+                pending_lang = lang
+                ready_text = take_translatable()
+                if ready_text:
+                    translation = self.engine.translate_text(ready_text, lang)
+            self.on_result(text, translation, lang)
+
+        # Stop: translate whatever sentence fragment is still buffered so
+        # the last words reach the translation pane too.
+        leftover = take_translatable(force=True)
+        if leftover and self.engine.can_translate(pending_lang):
+            self.on_result(
+                None, self.engine.translate_text(leftover, pending_lang), None)

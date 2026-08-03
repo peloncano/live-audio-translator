@@ -23,6 +23,12 @@ interpretation).
 
 ### 2. Selectable / better models (translation and, later, voices)
 
+**Translation-model half landed 2026-08-02 (D15)** — stage-2 adapters
+(Opus-MT / NLLB-600M / MADLAD-3B), auto-selection per machine, conversion
+tooling, and an A/B benchmark; see docs/accuracy-reliability-plan.md
+Phase A. Still open from this item: MADLAD benchmark, Whisper-size
+selection UI, runtime model reload, and TTS voices.
+
 Whisper model, Opus-MT model, and TTS voice are static constants in
 `config.py` today.
 
@@ -57,6 +63,11 @@ instrumentation OFF the hot path (the translation loop must not block on
 metric export; use the SDK's batch processors).
 
 ### 5. Persist sermons + app configuration in SQLite
+
+**Core landed 2026-08-02 (D16)** — `translator/store.py`: sessions/
+utterances/settings in WAL SQLite at `data/translator.db`, writer thread
+off the hot path, device+language restore on launch. Still open:
+export-to-text UI and richer settings coverage (models, thresholds).
 
 Capture entire sermons into a local DB **without affecting live translation
 latency**, and use the same DB to store configuration (selected device,

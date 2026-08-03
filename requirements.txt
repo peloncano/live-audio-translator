@@ -4,9 +4,12 @@ faster-whisper
 pyaudio
 numpy
 sentencepiece
-# CUDA runtime libs (no wheels for macOS; CPU int8 is used there instead)
+# CUDA runtime libs (no wheels for macOS)
 nvidia-cublas-cu12; sys_platform != "darwin"
 nvidia-cudnn-cu12; sys_platform != "darwin"
+
+# Apple-Silicon Macs run Whisper on the Metal GPU via MLX
+mlx-whisper; sys_platform == "darwin" and platform_machine == "arm64"
 
 # Needed only once, by setup_translator.py (model conversion):
 #   pip install torch transformers

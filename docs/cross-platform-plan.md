@@ -80,6 +80,24 @@ raise `paInvalidSampleRate`. See D12.
       (`.github/workflows/tests.yml`) — inert until the repo is pushed to
       GitHub.
 
+## Phase 5 — Best backend per architecture  [x]
+
+User requirement (2026-08-02): no architecture-based limitations — use the
+best inference path on whatever machine the app is installed on. Phase 1
+gave Apple-Silicon Macs CPU int8; their Metal GPU sat idle because
+CTranslate2 has no Metal backend. See D13.
+
+- [x] `translator/backends.py`: Whisper backend adapters with one surface —
+      `CT2Whisper` (faster-whisper; CUDA fp16 / CPU int8) and `MLXWhisper`
+      (mlx-whisper on the Metal GPU). `TranslationEngine` holds whichever
+      `config.resolve_backend()` chose; Opus-MT stays CTranslate2
+      everywhere (~50–150 ms even on CPU).
+- [x] Selection: CUDA → ct2/cuda/fp16 · Apple Silicon + mlx-whisper
+      installed → mlx · else ct2/cpu/int8. Forced via
+      `TRANSLATOR_WHISPER_BACKEND=ct2|mlx` (A/B testing on a Mac).
+- [x] `mlx-whisper` requirements marker (darwin + arm64 only); status bar
+      and window title report the chosen backend (`BACKEND_DESC`).
+
 ## Remaining / follow-ups
 
 - Windows re-verification on the production machine (GUI can't be checked

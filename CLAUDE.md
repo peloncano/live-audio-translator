@@ -43,9 +43,11 @@ Read `docs/environment.md` for detail. The short version:
 .\.venv\Scripts\python.exe tests\test_segmentation.py
 .\.venv\Scripts\python.exe tests\test_webserver.py
 .\.venv\Scripts\python.exe tests\test_textflow.py
+.\.venv\Scripts\python.exe tests\test_store.py
 
 # One-time model conversion (only if models/ is missing)
-.\.venv\Scripts\python.exe setup_translator.py
+.\.venv\Scripts\python.exe setup_translator.py            # opus-mt (default)
+.\.venv\Scripts\python.exe setup_translator.py nllb-600m  # recommended upgrade
 ```
 
 There is no linter/formatter configured. Match the existing style: ~90 char
@@ -56,11 +58,13 @@ lines, section-divider comments, docstrings explaining *why*.
 | Path | Contents |
 |---|---|
 | `main.py` | Entry point (thin) |
-| `translator/config.py` | ALL tunables + Windows shims (DLL paths, av stub) |
+| `translator/config.py` | ALL tunables + per-platform shims (DLL paths, av stub, CUDA .so preload) |
 | `translator/audio.py` | Device listing; `InputStream` thread = mic capture + pause-based utterance segmentation |
 | `translator/backends.py` | Whisper backend adapters (CT2 cuda/cpu, MLX Metal) — engine picks the best per machine |
 | `translator/engine.py` | `TranslationEngine` (Whisper via backend adapter + Opus-MT) + `InferenceWorker` thread (owns rolling context + sentence buffering, D14) |
 | `translator/textflow.py` | Sentence splitter for translation buffering (dependency-light, CI-tested) |
+| `translator/mt.py` | Stage-2 translation adapters (Opus-MT / NLLB / MADLAD) — auto-picked per machine, D15 |
+| `translator/store.py` | SQLite archive (sessions/utterances/settings), writer thread off the hot path, D16 |
 | `translator/webserver.py` | Phone-facing live page: stdlib HTTP + SSE, event ids, `/history`, operator `clear()` |
 | `translator/gui.py` | CustomTkinter window; wires audio → engine → panes + web server |
 | `setup_translator.py` | Converts Helsinki-NLP/opus-mt-es-en to CTranslate2 into `models/` |

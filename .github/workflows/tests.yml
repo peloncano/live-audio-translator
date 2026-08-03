@@ -35,3 +35,5 @@ jobs:
         run: python tests/test_webserver.py
       - name: Textflow tests
         run: python tests/test_textflow.py
+      - name: Store tests
+        run: python tests/test_store.py

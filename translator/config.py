@@ -73,9 +73,25 @@ MAX_PENDING_CHARS = 300
 # ------------------------------- Web server --------------------------------
 WEB_PORT = 8765                       # phones open http://<this-pc-ip>:8765
 
+# ------------------------- Reliability (D16) --------------------------------
+DOWNLOAD_STALL_SECONDS = 90   # model download with no bytes for this long → error
+WATCHDOG_SECONDS       = 180  # mic active but no worker output for this long → warn
+
 # -------------------------------- Paths ------------------------------------
 PROJECT_ROOT   = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-TRANSLATOR_DIR = os.path.join(PROJECT_ROOT, "models", "opus-mt-es-en-ct2")
+DB_PATH        = os.path.join(PROJECT_ROOT, "data", "translator.db")
+
+# ------------------- Stage 2: translation model (D15) ----------------------
+# Converted CTranslate2 model dirs (created by setup_translator.py).
+# "auto" picks the best installed model for this machine — see mt.resolve_model();
+# override with TRANSLATOR_MT=opus-mt|nllb-600m|madlad-3b.
+TRANSLATOR_MODEL = "auto"
+MT_MODEL_DIRS = {
+    "opus-mt":   os.path.join(PROJECT_ROOT, "models", "opus-mt-es-en-ct2"),
+    "nllb-600m": os.path.join(PROJECT_ROOT, "models", "nllb-200-600m-ct2"),
+    "madlad-3b": os.path.join(PROJECT_ROOT, "models", "madlad400-3b-ct2"),
+}
+TRANSLATOR_DIR = MT_MODEL_DIRS["opus-mt"]  # legacy name, kept for docs/tools
 
 # ------------------------------ Languages ----------------------------------
 # Fixing the input language skips Whisper's per-chunk detection — faster and
@@ -96,10 +112,9 @@ LANGUAGES = {
 }
 LANG_CODE_TO_NAME = {v: k for k, v in LANGUAGES.items() if v}
 
-# Languages stage 2 can translate to English (code -> converted model dir).
-# To add a language: convert its Opus-MT model (see setup_translator.py) and
-# add an entry here.
-TRANSLATABLE = {"es": TRANSLATOR_DIR}
+# Which languages stage 2 can translate depends on the selected model:
+# Opus-MT is es-only; NLLB/MADLAD cover every language above. Ask
+# mt.available_sources() — there is no static TRANSLATABLE list anymore (D15).
 
 
 _shims_applied = False

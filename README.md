@@ -28,8 +28,10 @@ live-audio-translation/
     ├── config.py            # all tunables + per-platform compatibility shims
     ├── audio.py             # device listing + microphone capture thread
     ├── backends.py          # Whisper backend adapters (CUDA / Apple Metal / CPU)
+    ├── mt.py                # translation model adapters (Opus-MT / NLLB / MADLAD)
     ├── engine.py            # two-stage pipeline & worker thread
     ├── textflow.py          # sentence splitter for translation buffering
+    ├── store.py             # SQLite archive: sermons + settings (data/, off hot path)
     ├── webserver.py         # phone-facing live page (stdlib HTTP + SSE)
     └── gui.py               # CustomTkinter window, wires everything together
 ```
@@ -67,7 +69,7 @@ The app starts a web server on port `8765` automatically. The blue line under th
 
 The pages are dark-themed, phone-friendly, auto-scroll (pausing when the reader scrolls up), and keep the screen awake where the browser allows it. Viewers who join late start from the moment they loaded the page; a **"Show earlier text"** button pulls in everything from before they joined. Phones that briefly drop Wi-Fi resume exactly where they left off (no gaps, no duplicates).
 
-**Storage & clearing:** the transcript lives only in the app's memory (last 1,000 entries — roughly an hour of speech); nothing is written to disk, and it's gone when the app closes. The **🗑 Clear** button in the desktop app empties that buffer, both desktop panes, and every connected phone's screen — clearing is deliberately operator-only, so an audience member can't erase it for everyone.
+**Storage & clearing:** the live web feed is served from memory (last 1,000 entries — roughly an hour of speech). Since D16, every session is **also archived locally** to `data/translator.db` (SQLite) so a crash or restart doesn't lose the sermon — nothing ever leaves the machine. The **🗑 Clear** button empties the live buffer, both desktop panes, and every connected phone's screen (the archive is unaffected) — clearing is deliberately operator-only, so an audience member can't erase it for everyone.
 
 > **Windows Firewall:** the first time you press Start after launching, Windows may ask whether to allow Python to accept connections — choose **Allow** on *Private networks*, or phones won't be able to connect. The URL only works for devices on your local network; nothing is exposed to the internet.
 
@@ -96,9 +98,13 @@ py -3.12 -m venv .venv
 # 3. Converter dependencies (used once, by the next step)
 .\.venv\Scripts\python.exe -m pip install torch transformers
 
-# 4. One-time: download + convert the Opus-MT es→en translation model
-.\.venv\Scripts\python.exe setup_translator.py
+# 4. One-time: download + convert a translation model. Recommended: nllb-600m
+#    (markedly better than the original opus-mt; ~2.5 GB download → ~600 MB).
+#    Options: opus-mt (default, lightweight, es-only) · nllb-600m · madlad-3b
+.\.venv\Scripts\python.exe setup_translator.py nllb-600m
 ```
+
+The app auto-selects the best installed translation model per machine (`TRANSLATOR_MODEL = "auto"`); compare candidates on your own material with `tests/bench_translation.py`. With NLLB or MADLAD installed, **every language in the From dropdown translates to English**, not just Spanish.
 
 **macOS / Linux** — same steps, but PyAudio needs PortAudio installed first,
 and the venv paths use `bin/` instead of `Scripts\`:
@@ -161,7 +167,7 @@ Everything tunable lives in [`translator/config.py`](translator/config.py):
 | `MODEL_NAME` | `"large-v3-turbo"` | Whisper model for transcription |
 | `COMPUTE_TYPE` | `"float16"` | `"int8_float16"` halves VRAM |
 | `SILENCE_PEAK` | `0.010` | Chunks quieter than this skip inference entirely |
-| `TRANSLATABLE` | `{"es": ...}` | Language code → converted Opus-MT model dir. To add French: copy `setup_translator.py` with model id `Helsinki-NLP/opus-mt-fr-en`, then add `"fr"` here. |
+| `TRANSLATOR_MODEL` | `"auto"` | Stage-2 model: `auto` picks the best installed (MADLAD on CUDA, NLLB on CPU/Apple, Opus-MT fallback). Force with the `TRANSLATOR_MT` env var. Translatable languages come from the selected model (Opus-MT: Spanish only; NLLB/MADLAD: all listed languages). |
 | `DOMAIN_PROMPTS` | es: church seed | Per-language hint fed to Whisper (with a rolling transcript tail) so domain words are heard right — *cuervos*, not *cuerpos*. Tuned for sermons; edit or empty it for other domains. |
 | `CONTEXT_WORDS` | `40` | How many previous transcript words Whisper sees per utterance. |
 | `MAX_PENDING_CHARS` | `300` | Translation waits for complete sentences; an unfinished fragment is flushed anyway past this size (and on Stop). |

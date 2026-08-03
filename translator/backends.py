@@ -25,9 +25,66 @@ faster_whisper must not be imported before config.apply_platform_shims()
 (see engine.py), and mlx_whisper only exists on Apple Silicon.
 """
 
+import os
+import threading
+import time
+
 import numpy as np
 
 from . import config
+
+
+def _dir_size(path):
+    total = 0
+    for root, _dirs, files in os.walk(path):
+        for f in files:
+            try:
+                total += os.path.getsize(os.path.join(root, f))
+            except OSError:
+                pass
+    return total
+
+
+def download_with_progress(repo_id, on_status, label):
+    """Pre-download an HF repo, reporting byte progress to the status bar.
+
+    Exists because the app once sat silently on a 0-byte stalled download
+    with the UI stuck at "Loading…" (D16). Progress is measured by polling
+    the repo's cache folder; if it stops growing for DOWNLOAD_STALL_SECONDS
+    the load fails with actionable guidance instead of hanging forever.
+    Already-cached models return in milliseconds.
+    """
+    from huggingface_hub import constants as hf_constants
+    from huggingface_hub import snapshot_download
+
+    folder = os.path.join(hf_constants.HF_HUB_CACHE,
+                          "models--" + repo_id.replace("/", "--"))
+    outcome = {}
+
+    def work():
+        try:
+            outcome["path"] = snapshot_download(repo_id)
+        except Exception as e:
+            outcome["error"] = e
+
+    t = threading.Thread(target=work, daemon=True)
+    t.start()
+    last_size, last_change = -1, time.time()
+    while t.is_alive():
+        t.join(2.0)
+        size = _dir_size(folder)
+        if size != last_size:
+            last_size, last_change = size, time.time()
+            on_status(f"Downloading {label}…  {size / 1e6:.0f} MB")
+        elif time.time() - last_change > config.DOWNLOAD_STALL_SECONDS:
+            # The download thread is left running (daemon); if it recovers,
+            # the next Start resumes from the cached bytes.
+            raise RuntimeError(
+                f"Download of {label} stalled at {size / 1e6:.0f} MB. "
+                "Check the internet connection and press Start again to resume.")
+    if "error" in outcome:
+        raise outcome["error"]
+    return outcome.get("path")
 
 
 class CT2Whisper:
@@ -35,6 +92,18 @@ class CT2Whisper:
 
     def load(self, on_status):
         from faster_whisper import WhisperModel
+        try:
+            # Pre-download with progress + stall detection (D16); _MODELS
+            # maps the short name to its HF repo. Unknown names (local
+            # paths, future models) fall through to WhisperModel's own
+            # downloader.
+            from faster_whisper.utils import _MODELS
+            repo = _MODELS.get(config.MODEL_NAME)
+            if repo:
+                download_with_progress(repo, on_status,
+                                       f"Whisper {config.MODEL_NAME}")
+        except ImportError:
+            pass
         on_status(f"Loading Whisper {config.MODEL_NAME} "
                   f"({config.DEVICE} {config.COMPUTE_TYPE})…")
         self.model = WhisperModel(config.MODEL_NAME, device=config.DEVICE,
@@ -64,6 +133,8 @@ class MLXWhisper:
     def load(self, on_status):
         import mlx_whisper
         self._mlx = mlx_whisper
+        download_with_progress(config.MLX_WHISPER_REPO, on_status,
+                               f"Whisper {config.MLX_WHISPER_REPO}")
         on_status(f"Loading Whisper {config.MLX_WHISPER_REPO} on Metal…")
         # mlx_whisper loads (and downloads) lazily per repo on first call;
         # a warm-up on a hair of silence moves that cost into load time so

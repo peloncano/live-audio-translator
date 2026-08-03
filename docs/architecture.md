@@ -21,9 +21,13 @@ InferenceWorker thread (translator/engine.py)
    │            CT2/CUDA fp16 · MLX/Metal on Apple Silicon · CT2/CPU int8)
    │           task="transcribe", language fixed or auto, beam 1, vad OFF,
    │           initial_prompt = domain seed + rolling transcript tail (D14)
-   │  Stage 2: ctranslate2.Translator(opus-mt-es-en-ct2, cuda fp16 or cpu int8)
+   │  Stage 2: translation via the model adapter in translator/mt.py
+   │           (Opus-MT / NLLB-600M / MADLAD-3B, auto-picked per machine —
+   │            D15; cuda fp16 or cpu int8)
    │           fed complete sentences only (textflow.py buffers fragments, D14)
    │           sentencepiece encode → translate_batch(beam 2) → decode
+   │  Every result is also archived to data/translator.db (store.py writer
+   │  thread — off the hot path, D16)
    ▼
 callbacks → gui.py (marshalled via .after onto the Tk main thread)
    ├── input pane   +  server.broadcast("input", text)

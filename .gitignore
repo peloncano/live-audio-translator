@@ -4,6 +4,10 @@
 # Converted translation models (regenerate with setup_translator.py)
 models/
 
+# Local database (sermon archive + settings) and private benchmark sentences
+data/
+bench_sentences*.txt
+
 # Python
 __pycache__/
 *.pyc

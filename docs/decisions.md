@@ -324,3 +324,75 @@ error classes were visible in a real run:
 `transcribe_chunk` (transcription only); translation orchestration lives in
 `InferenceWorker`, which owns the context and pending buffers per session.
 `on_result(text, translation, lang)` may now carry `None` for either field.
+
+## D15. Stage-2 model adapters: NLLB / MADLAD upgrades over Opus-MT
+
+**Problem:** Opus-MT es→en is small and literal — the D14 test showed idiom
+misses ("pajaritos cafecitos" → "little coffees") and pronoun guessing that
+no amount of prompting fixes. Phase A of docs/accuracy-reliability-plan.md.
+
+**Decision (translator/mt.py, same pattern as backends.py):**
+- Adapters `OpusMT` / `NLLB` / `MADLAD` behind one surface
+  (`load`, `translate(text, src_lang)`, `sources`, `name`). The engine holds
+  whichever `mt.resolve_model()` picks.
+- `config.TRANSLATOR_MODEL = "auto"` prefers quality within the machine's
+  latency budget: CUDA → madlad-3b > nllb-600m > opus-mt; CPU/Apple → 
+  nllb-600m > opus-mt > madlad-3b (3B on CPU unproven for live use).
+  `TRANSLATOR_MT` env var forces a specific installed model.
+- `setup_translator.py [opus-mt|nllb-600m|madlad-3b]` converts any of the
+  three (int8 — ctranslate2 re-quantizes to the runtime compute type).
+  NLLB needs FLORES language tokens + `eng_Latn` target prefix; MADLAD is
+  T5-style with a `<2en>` source prefix; both use one `tokenizer.spm`.
+- `tests/bench_translation.py` (manual, not CI) runs every installed model
+  over the D14 failure sentences + optional private ones, side by side
+  with latency. Private sermon sentences stay untracked
+  (`bench_sentences*.txt` is git-ignored).
+- **NLLB/MADLAD are multilingual (many→en)** — the static
+  `config.TRANSLATABLE` dict is gone; translatability now comes from the
+  selected adapter's `sources` (`engine.can_translate` /
+  `mt.available_sources()`). With NLLB installed, every language in the
+  From dropdown translates, not just Spanish.
+
+**Rejected:** re-quantizing existing opus-mt installs (they keep working
+as-is); GUI model picker (auto + env override suffices until roadmap
+item 2's settings UI); LLM-translator (Phase B — only if NLLB/MADLAD still
+miss on real sermons).
+
+**Measured (M4, CPU int8, D14 eval set):** see the PR/bench output —
+NLLB-600M fixed the "little coffees"-class errors at ~2× Opus-MT latency
+(still well under the utterance budget).
+
+## D16. Reliability: download progress/stall detection, worker retry, watchdog, SQLite archive
+
+**Problem:** observed failure modes — the app once hung silently on a
+0-byte model download ("Loading…" forever); a fatal engine error killed
+the session with no recovery; a wedged pipeline would be invisible during
+a live service; and a crash lost the whole sermon (in-memory only).
+Phase D of docs/accuracy-reliability-plan.md.
+
+**Decision:**
+- **`backends.download_with_progress()`**: models are pre-downloaded with
+  byte progress on the status bar (polling the HF cache folder — works
+  regardless of which library downloads) and a stall detector
+  (`DOWNLOAD_STALL_SECONDS` = 90 without new bytes → actionable error;
+  the next Start resumes from the cached bytes).
+- **Worker auto-recovery**: `InferenceWorker.run` gives the session ONE
+  automatic retry — on a fatal error it announces, `engine.reset()`s
+  (drops both models), reloads, and continues; a second failure surfaces
+  via `on_fatal` as before.
+- **Watchdog (gui)**: any worker signal counts as liveness; if the mic has
+  heard speech recently but the worker has been silent for
+  `WATCHDOG_SECONDS` (180), the status bar warns the operator. No
+  auto-restart — the operator decides during a service.
+- **SQLite archive (`translator/store.py`)**: `sessions` / `utterances` /
+  `settings` in WAL mode at `data/translator.db` (git-ignored). All writes
+  go through a queue to a dedicated writer thread — the hot path only
+  enqueues. Device and language selections persist and restore on launch.
+  Store failures never propagate (worst case: no archive). CI-tested
+  (`tests/test_store.py`). The web server's in-memory history stays the
+  live buffer (D9); the DB is the archive.
+
+**Rejected:** auto-restarting the pipeline from the watchdog (an operator
+mid-service should decide, not a timer); aborting a stalled download
+thread (daemon thread keeps downloading — a retry resumes further along);
+per-utterance fsync (WAL + commit-per-job is durable enough for this).

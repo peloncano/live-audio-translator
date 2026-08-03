@@ -24,7 +24,7 @@ class LiveTranslatorApp(ctk.CTk):
         ctk.set_appearance_mode("dark")
         ctk.set_default_color_theme("dark-blue")
         self.title(f"Live Audio Translator  —  Whisper turbo + Opus-MT "
-                   f"({config.DEVICE} {config.COMPUTE_TYPE})")
+                   f"({config.BACKEND_DESC})")
         self.geometry("1100x660")
         self.minsize(820, 460)
 
@@ -267,9 +267,12 @@ class LiveTranslatorApp(ctk.CTk):
     #  Worker callbacks (arrive on worker threads)                       #
     # ------------------------------------------------------------------ #
     def _on_result(self, text, translation, _lang):
-        self._append_to(self.input_box, text)
-        if self.server is not None:
-            self.server.broadcast("input", text)
+        # text or translation may be None: translation is sentence-buffered,
+        # so it can arrive with a later chunk or on its own at Stop (D14).
+        if text:
+            self._append_to(self.input_box, text)
+            if self.server is not None:
+                self.server.broadcast("input", text)
         if translation:
             self._append_to(self.output_box, translation)
             if self.server is not None:

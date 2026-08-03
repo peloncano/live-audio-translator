@@ -27,7 +27,9 @@ live-audio-translation/
 └── translator/
     ├── config.py            # all tunables + per-platform compatibility shims
     ├── audio.py             # device listing + microphone capture thread
-    ├── engine.py            # Whisper + Opus-MT GPU pipeline & worker thread
+    ├── backends.py          # Whisper backend adapters (CUDA / Apple Metal / CPU)
+    ├── engine.py            # two-stage pipeline & worker thread
+    ├── textflow.py          # sentence splitter for translation buffering
     ├── webserver.py         # phone-facing live page (stdlib HTTP + SSE)
     └── gui.py               # CustomTkinter window, wires everything together
 ```
@@ -44,7 +46,12 @@ Mic ─► [Recorder thread] ─► queue ─► [Inference thread] ────
                                               translates (CUDA fp16, ~50–150 ms)
 ```
 
-The recorder doesn't cut audio on a fixed timer — it buffers while someone is speaking and cuts when it hears a ~0.6 s pause (10 s hard cap for monologues, plus a short pre-roll so word onsets aren't clipped). Whisper and Opus-MT therefore almost always receive **complete sentences**, which materially improves translation quality — Opus-MT translating half a Spanish clause guesses at gender and word order; given the full sentence it doesn't have to.
+The recorder doesn't cut audio on a fixed timer — it buffers while someone is speaking and cuts when it hears a ~0.9 s pause (10 s hard cap for monologues, plus a short pre-roll so word onsets aren't clipped). Whisper and Opus-MT therefore almost always receive **complete sentences**, which materially improves translation quality — Opus-MT translating half a Spanish clause guesses at gender and word order; given the full sentence it doesn't have to.
+
+Two further accuracy mechanisms run on top of that (see D14 in `docs/decisions.md`):
+
+- **Rolling context for Whisper** — each utterance is decoded with a prompt made of the last ~40 transcript words plus a configurable domain hint, so chunk N+1 knows what chunk N said and domain vocabulary stays consistent.
+- **Sentence-buffered translation** — the transcript pane updates per utterance, but text only goes to the translation model once complete sentences are available; unfinished fragments wait for their ending (and are flushed on Stop). The translation pane therefore trails the transcript by up to one sentence — that's deliberate.
 
 Why two stages? Whisper's `large-v3-turbo` is fast but was distilled **without** the translate task — asked to translate, it silently returns a transcript. So this app transcribes with turbo and hands the text to a small dedicated translation model (Helsinki-NLP Opus-MT es-en) running on the same CTranslate2 engine. That's faster than single-stage `large-v3` translation *and* produces both the original text and the translation.
 
@@ -69,11 +76,11 @@ The pages are dark-themed, phone-friendly, auto-scroll (pausing when the reader 
 | Component | Requirement |
 |---|---|
 | OS | Windows 11 (primary, tested live) · macOS · Linux |
-| GPU | NVIDIA GPU with ~2.5 GB free VRAM recommended. Without one (macOS, non-NVIDIA boxes) the app falls back to CPU int8 — it works, but inference lags well behind live speech until you pick a smaller Whisper model in `config.py`. |
+| GPU | Uses the best path available per machine: NVIDIA GPU (CUDA fp16, ~2.5 GB VRAM) · Apple-Silicon Mac (Metal GPU via MLX) · anything else falls back to CPU int8, where a smaller Whisper model in `config.py` keeps up with live speech better. |
 | Python | **3.12** on Windows (3.14 has no PyAudio wheel); 3.12+ elsewhere (PyAudio compiles against an installed PortAudio) |
 | Microphone | Any input device PyAudio can see |
 
-On Windows/Linux with an NVIDIA card, the CUDA runtime comes from the `nvidia-cublas-cu12` / `nvidia-cudnn-cu12` pip packages — **no system CUDA Toolkit needed**. `translator/config.py` puts their libraries on the loader path at startup and picks the backend (CUDA fp16 vs. CPU int8) automatically; `TRANSLATOR_DEVICE=cpu` forces the CPU path.
+On Windows/Linux with an NVIDIA card, the CUDA runtime comes from the `nvidia-cublas-cu12` / `nvidia-cudnn-cu12` pip packages — **no system CUDA Toolkit needed**. `translator/config.py` puts their libraries on the loader path at startup and picks the backend automatically: CUDA fp16 where an NVIDIA GPU exists, the Metal GPU (via `mlx-whisper`) on Apple-Silicon Macs, CPU int8 otherwise. `TRANSLATOR_DEVICE=cpu` forces the CPU path; `TRANSLATOR_WHISPER_BACKEND=ct2` forces faster-whisper on a Mac (for comparison).
 
 ## Setup
 
@@ -132,7 +139,13 @@ The status bar proves where inference runs after loading: `Device: NVIDIA GeForc
 
 ### Expected latency
 
-Text appears about a second after the speaker **pauses** (0.6 s pause detection + ~0.5 s inference) — short remarks show up almost immediately, and only an unbroken monologue waits for the 10 s cap. This is both faster and more accurate than fixed-interval chunking, because sentences are never sliced mid-word.
+Transcript text appears roughly 1–2 s after the speaker **pauses** (0.9 s pause detection + inference) — short remarks show up almost immediately, and only an unbroken monologue waits for the 10 s cap. The translation trails the transcript by up to one sentence (it waits for sentence-final punctuation — accuracy over speed). This is both faster and more accurate than fixed-interval chunking, because sentences are never sliced mid-word.
+
+### Accuracy tips
+
+- **Microphone quality dominates.** A Bluetooth headset mic (call-oriented profile, aggressive noise suppression) audibly hurts recognition — prefer a USB/wired mic or an audio interface.
+- If a domain word keeps being misheard, put it (or a short phrase using it) in `DOMAIN_PROMPTS` in `translator/config.py`.
+- If sentences still get chopped, raise `PAUSE_SECONDS`; if the output feels sluggish in back-and-forth conversation, lower it.
 
 ## Configuration
 
@@ -140,7 +153,7 @@ Everything tunable lives in [`translator/config.py`](translator/config.py):
 
 | Constant | Default | Notes |
 |---|---|---|
-| `PAUSE_SECONDS` | `0.6` | Silence gap that ends an utterance. Raise to ~0.8 if a slow speaker's sentences get split; lower to ~0.4 for snappier output. |
+| `PAUSE_SECONDS` | `0.9` | Silence gap that ends an utterance. 0.9 suits sermon-style delivery (dramatic mid-sentence pauses); lower toward ~0.5 for snappy conversational turns. |
 | `MAX_UTTERANCE_SECONDS` | `10` | Cap for unbroken speech. The cut lands at the quietest moment in the last `CAP_SPLIT_WINDOW` (2 s) and the audio after the cut carries into the next utterance — nothing is dropped. |
 | `PRE_ROLL_SECONDS` | `0.3` | Audio kept from before speech onset so first syllables aren't clipped |
 | `MIN_VOICED_SECONDS` | `0.3` | Sounds shorter than this (door slams, coughs) are discarded |
@@ -149,6 +162,9 @@ Everything tunable lives in [`translator/config.py`](translator/config.py):
 | `COMPUTE_TYPE` | `"float16"` | `"int8_float16"` halves VRAM |
 | `SILENCE_PEAK` | `0.010` | Chunks quieter than this skip inference entirely |
 | `TRANSLATABLE` | `{"es": ...}` | Language code → converted Opus-MT model dir. To add French: copy `setup_translator.py` with model id `Helsinki-NLP/opus-mt-fr-en`, then add `"fr"` here. |
+| `DOMAIN_PROMPTS` | es: church seed | Per-language hint fed to Whisper (with a rolling transcript tail) so domain words are heard right — *cuervos*, not *cuerpos*. Tuned for sermons; edit or empty it for other domains. |
+| `CONTEXT_WORDS` | `40` | How many previous transcript words Whisper sees per utterance. |
+| `MAX_PENDING_CHARS` | `300` | Translation waits for complete sentences; an unfinished fragment is flushed anyway past this size (and on Stop). |
 
 Languages without an entry in `TRANSLATABLE` still get a live transcript; the translation pane stays empty and the status bar says so.
 

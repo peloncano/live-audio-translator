@@ -1,17 +1,16 @@
 """The two-stage pipeline and its worker thread.
 
-Stage 1: Whisper large-v3-turbo TRANSCRIBES the spoken language.
+Stage 1: Whisper large-v3-turbo TRANSCRIBES the spoken language, through the
+         per-platform backend adapter in backends.py (CUDA fp16, Apple Metal,
+         or CPU int8 — whichever is best on this machine).
          (turbo was distilled without the translate task, so translation is
           done separately rather than asking Whisper for it.)
 Stage 2: Opus-MT es->en (CTranslate2) translates the transcript.
-
-Both stages run on the backend picked by config.resolve_backend():
-CUDA fp16 where an NVIDIA GPU exists, otherwise CPU int8.
 """
 
 from . import config
 
-config.apply_platform_shims()  # MUST precede the faster_whisper import
+config.apply_platform_shims()  # MUST precede any faster_whisper import
 config.resolve_backend()       # MUST follow the shims (CUDA probing)
 
 import os
@@ -23,11 +22,22 @@ import threading
 import numpy as np
 import ctranslate2
 import sentencepiece as spm
-from faster_whisper import WhisperModel
+
+from . import backends, textflow
 
 
 def device_name():
     """Best-effort human-readable device name (proof of where inference runs)."""
+    if config.WHISPER_BACKEND == "mlx":
+        try:
+            out = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"],
+                                 capture_output=True, text=True, timeout=5)
+            chip = out.stdout.strip()
+            if chip:
+                return f"{chip} GPU (Metal)"
+        except Exception:
+            pass
+        return "Apple GPU (Metal)"
     if config.DEVICE != "cuda":
         return f"CPU ({platform.machine()})"
     try:
@@ -58,15 +68,14 @@ class TranslationEngine:
         return self.whisper is not None
 
     def load(self, on_status=lambda msg: None):
-        """Load both models onto the GPU. Safe to call again (no-op)."""
+        """Load both models. Safe to call again (no-op)."""
         if self.whisper is None:
-            on_status(f"Loading Whisper {config.MODEL_NAME} on GPU…")
-            self.whisper = WhisperModel(
-                config.MODEL_NAME, device=config.DEVICE,
-                compute_type=config.COMPUTE_TYPE)
+            whisper = backends.create_whisper()
+            whisper.load(on_status)
+            self.whisper = whisper  # assign only after a successful load
 
         if self.translator is None and os.path.isdir(config.TRANSLATOR_DIR):
-            on_status("Loading Opus-MT es→en translator on GPU…")
+            on_status(f"Loading Opus-MT es→en translator ({config.DEVICE})…")
             self.translator = ctranslate2.Translator(
                 config.TRANSLATOR_DIR, device=config.DEVICE,
                 compute_type=config.COMPUTE_TYPE)
@@ -82,37 +91,22 @@ class TranslationEngine:
         pieces = [p for p in results[0].hypotheses[0] if p != "</s>"]
         return self.sp_target.decode(pieces)
 
-    def process_chunk(self, audio_f32, language):
-        """One audio chunk -> (transcript, translation-or-None, lang) or None.
+    def transcribe_chunk(self, audio_f32, language, prompt=None):
+        """One audio chunk -> (transcript, lang) or None.
 
-        language: fixed ISO code, or None for auto-detect.
+        language: fixed ISO code, or None for auto-detect. prompt: Whisper
+        initial_prompt (rolling context — built by the worker, D14).
+        Translation is orchestrated by InferenceWorker, which buffers
+        transcripts until whole sentences are available.
         """
         # Fast path: skip chunks with no audible signal at all
         if float(np.abs(audio_f32).max()) < config.SILENCE_PEAK:
             return None
 
-        segments, info = self.whisper.transcribe(
-            audio_f32,
-            task="transcribe",
-            language=language,     # None = auto-detect
-            beam_size=1,
-            # The recorder already segments by voice activity, so Whisper's
-            # internal VAD is redundant here — and it tended to clip quiet
-            # first/last words off an utterance (breathy sentence endings).
-            vad_filter=False,
-        )
-        text = " ".join(s.text.strip() for s in segments).strip()
+        text, detected = self.whisper.transcribe(audio_f32, language, prompt)
         if not text:
             return None
-
-        lang = language or info.language
-        translation = None
-        if lang == "en":
-            translation = text  # already English: mirror the transcript
-        elif lang in config.TRANSLATABLE and self.translator is not None:
-            translation = self.translate_text(text)
-
-        return text, translation, lang
+        return text, (language or detected)
 
 
 class InferenceWorker(threading.Thread):
@@ -140,9 +134,27 @@ class InferenceWorker(threading.Thread):
             if self.engine.translator is None:
                 self.on_status("Translator model missing — run setup_translator.py. "
                                "Transcript-only mode.")
-            ready = (f"Device: {device_name()}  |  Whisper {config.MODEL_NAME} + Opus-MT "
-                     f"on {config.DEVICE} ({config.COMPUTE_TYPE})  —  listening…")
+            ready = (f"Device: {device_name()}  |  Whisper {config.MODEL_NAME} "
+                     f"({config.BACKEND_DESC}) + Opus-MT ({config.DEVICE} "
+                     f"{config.COMPUTE_TYPE})  —  listening…")
             self.on_status(ready)
+
+            # Rolling transcript tail fed back to Whisper as initial_prompt,
+            # and transcript held back from translation until sentences
+            # complete (both D14 — accuracy on continuous speech).
+            context = ""
+            pending = ""
+
+            def take_translatable(force=False):
+                """Complete sentences from the pending buffer (or all of it
+                when forced / oversized), removing what's taken."""
+                nonlocal pending
+                complete, rest = textflow.split_sentences(pending)
+                if not complete and (force or len(pending) > config.MAX_PENDING_CHARS):
+                    complete, rest = pending.strip(), ""
+                if complete:
+                    pending = rest
+                return complete
 
             while not self.stop_event.is_set():
                 try:
@@ -152,15 +164,34 @@ class InferenceWorker(threading.Thread):
 
                 # Int16 bytes -> normalized float32 in [-1.0, 1.0]
                 audio = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
-                result = self.engine.process_chunk(audio, self.language)
+                seed = config.DOMAIN_PROMPTS.get(self.language, "")
+                result = self.engine.transcribe_chunk(
+                    audio, self.language, f"{seed} {context}".strip() or None)
                 if result is None:
                     continue
 
-                text, translation, lang = result
+                text, lang = result
+                context = " ".join((context + " " + text)
+                                   .split()[-config.CONTEXT_WORDS:])
                 if self.language is None and lang:
                     name = config.LANG_CODE_TO_NAME.get(lang, lang)
                     self.on_status(f"{ready.split('—')[0]}—  detected: {name}")
+
+                translation = None
+                if lang == "en":
+                    translation = text  # already English: mirror the transcript
+                elif lang in config.TRANSLATABLE and self.engine.translator is not None:
+                    pending += (" " if pending else "") + text
+                    ready_text = take_translatable()
+                    if ready_text:
+                        translation = self.engine.translate_text(ready_text)
                 self.on_result(text, translation, lang)
+
+            # Stop: translate whatever sentence fragment is still buffered so
+            # the last words reach the translation pane too.
+            leftover = take_translatable(force=True)
+            if leftover and self.engine.translator is not None:
+                self.on_result(None, self.engine.translate_text(leftover), None)
 
         except Exception as e:  # CUDA/cuDNN failure, OOM, model load error...
             self.on_fatal(e)

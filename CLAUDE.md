@@ -42,6 +42,7 @@ Read `docs/environment.md` for detail. The short version:
 # Run tests (plain-assert scripts; they print ALL ... TESTS PASSED)
 .\.venv\Scripts\python.exe tests\test_segmentation.py
 .\.venv\Scripts\python.exe tests\test_webserver.py
+.\.venv\Scripts\python.exe tests\test_textflow.py
 
 # One-time model conversion (only if models/ is missing)
 .\.venv\Scripts\python.exe setup_translator.py
@@ -57,7 +58,9 @@ lines, section-divider comments, docstrings explaining *why*.
 | `main.py` | Entry point (thin) |
 | `translator/config.py` | ALL tunables + Windows shims (DLL paths, av stub) |
 | `translator/audio.py` | Device listing; `InputStream` thread = mic capture + pause-based utterance segmentation |
-| `translator/engine.py` | `TranslationEngine` (Whisper + Opus-MT on CUDA) + `InferenceWorker` thread |
+| `translator/backends.py` | Whisper backend adapters (CT2 cuda/cpu, MLX Metal) — engine picks the best per machine |
+| `translator/engine.py` | `TranslationEngine` (Whisper via backend adapter + Opus-MT) + `InferenceWorker` thread (owns rolling context + sentence buffering, D14) |
+| `translator/textflow.py` | Sentence splitter for translation buffering (dependency-light, CI-tested) |
 | `translator/webserver.py` | Phone-facing live page: stdlib HTTP + SSE, event ids, `/history`, operator `clear()` |
 | `translator/gui.py` | CustomTkinter window; wires audio → engine → panes + web server |
 | `setup_translator.py` | Converts Helsinki-NLP/opus-mt-es-en to CTranslate2 into `models/` |

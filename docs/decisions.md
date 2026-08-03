@@ -236,3 +236,91 @@ raise `[Errno -9997] Invalid sample rate`.
 16 kHz data — same peaks). A resampled buffer is occasionally empty
 (`b""`) when the resampler is starved; the segmenter treats it as a silent
 buffer, which is harmless.
+
+## D13. Per-platform Whisper backend (MLX on Apple Silicon)
+
+**Problem:** after D11, Apple-Silicon Macs ran Whisper on CPU int8 — the
+M-series GPU sat idle because CTranslate2 has no Metal backend. The user's
+requirement: the app must use the best available resources on whatever
+machine it's installed on, with no architecture-based limitations.
+
+**Decision:** stage 1 (Whisper) goes through an adapter layer,
+`translator/backends.py`, with two implementations sharing one surface
+(`load(on_status)` / `transcribe(audio_f32_16k, language) → (text, lang)`):
+- `CT2Whisper` — faster-whisper/CTranslate2; CUDA fp16 or CPU int8. The
+  primary Windows machine's path, behavior identical to before D13.
+- `MLXWhisper` — mlx-whisper on the Metal GPU (`mlx-community/
+  whisper-large-v3-turbo`, same model as `MODEL_NAME`). Model load is
+  warmed in `load()` (mlx_whisper loads lazily per repo on first call).
+
+`config.resolve_backend()` picks: CUDA → ct2/cuda; Apple Silicon with
+mlx_whisper installed → mlx (CT2 stages stay cpu/int8); else ct2/cpu.
+`TRANSLATOR_WHISPER_BACKEND=ct2` forces faster-whisper on a Mac for A/B
+comparison. Stage 2 (Opus-MT) stays CTranslate2 everywhere — ~50–150 ms
+even on CPU; a Metal path for it would buy nothing perceptible.
+
+**Rejected:**
+- whisper.cpp/pywhispercpp: also Metal, but a clunkier Python story than
+  MLX and a second non-pip build dependency.
+- Porting Opus-MT to MLX: cost (a custom conversion + decode loop) with no
+  user-visible latency win.
+- Making the backend a GUI choice now: it's auto-detected; a manual picker
+  belongs to roadmap item 2 (selectable models) if ever.
+
+**Consequences:**
+- `vad_filter=False` was a faster-whisper argument; mlx-whisper has no VAD
+  to disable — hallucination protection still holds because the recorder's
+  segmentation never sends silence to the model (D7).
+- `mlx-whisper` is a requirements.txt entry gated on
+  `sys_platform == "darwin" and platform_machine == "arm64"`.
+- MLX weights are a separate ~1.6 GB HF download
+  (`mlx-community/whisper-large-v3-turbo`), cached alongside the CT2 ones.
+
+## D14. Accuracy: rolling Whisper context, sentence-buffered translation, 0.9 s pause
+
+**Problem (live sermon test, 2026-08-02, Luke 12:24):** three compounding
+error classes were visible in a real run:
+1. Whisper misheard domain words as everyday homophones with no context per
+   chunk: *cuervos*→"cuerpos", *siegan*→"ciegan", *Mirad las aves*→"Mire
+   las artes", *ni granero*→"mi granero".
+2. Utterances were cut at brief oratorical pauses mid-sentence (0.6 s), so
+   Opus-MT translated subject-less fragments and guessed pronouns/register
+   ("He did that.", "people are feeding **you**" for the birds).
+3. Opus-MT translated idioms literally ("pajaritos cafecitos" → "little
+   coffees") — a model limitation, deferred (see below).
+
+**Decision (three changes):**
+- **Rolling context prompt.** The worker feeds each utterance an
+  `initial_prompt` = per-language domain seed (`config.DOMAIN_PROMPTS`,
+  tuned for church services, user-editable) + the last `CONTEXT_WORDS` (40)
+  words of transcript. Both backends accept it (faster-whisper and
+  mlx-whisper both implement `initial_prompt`). Once a domain word is
+  transcribed correctly it stays consistent in later chunks.
+  Hallucination risk from prompting is contained because the recorder
+  never sends silence to Whisper (D7).
+- **Sentence-buffered translation.** `translator/textflow.py::split_sentences`
+  holds transcript back until sentence-final punctuation arrives; only
+  complete sentences go to Opus-MT. The transcript pane stays per-utterance
+  (instant); the translation pane trails by up to a sentence. Fragments are
+  force-flushed past `MAX_PENDING_CHARS` (300) and on Stop, so nothing is
+  ever silently dropped. GUI/webserver handle text-only and
+  translation-only result events. Kept dependency-light and CI-tested
+  (`tests/test_textflow.py`), incl. a guard so "Lucas 12.24" doesn't split.
+- **`PAUSE_SECONDS` 0.6 → 0.9.** Preaching pauses mid-sentence longer than
+  conversation; 0.6 s produced the fragment stream above. Costs ~0.3 s
+  latency; buys whole sentences into both stages.
+
+**Rejected / deferred:**
+- Bigger beam sizes: kept beam 1 — context prompting attacks the actual
+  error class (domain homophones); beam mostly costs latency here.
+- Better translation model (NLLB-600M / MADLAD CT2): the right fix for
+  literal idiom errors, but a model download/conversion step — deferred to
+  roadmap item 2, not a quick tune.
+- Time-based flush of the pending buffer: char-cap + Stop-flush is simpler
+  and covers the realistic cases (continuous speech produces punctuation
+  regularly).
+
+**Consequence:** `TranslationEngine.process_chunk` became
+`transcribe_chunk` (transcription only); translation orchestration lives in
+`InferenceWorker`, which owns the context and pending buffers per session.
+`on_result(text, translation, lang)` may now carry `None` for either field.

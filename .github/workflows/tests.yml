@@ -33,3 +33,5 @@ jobs:
         run: python tests/test_segmentation.py
       - name: Web server tests
         run: python tests/test_webserver.py
+      - name: Textflow tests
+        run: python tests/test_textflow.py
